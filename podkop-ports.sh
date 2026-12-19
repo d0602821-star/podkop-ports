@@ -1,5 +1,5 @@
 #!/bin/sh
-# Podkop Ports 1.0 — OpenWrt ash. Сохранять в UTF-8 без BOM, строки LF.
+# Podkop Ports 1.1 — OpenWrt ash. Сохранять в UTF-8 без BOM, строки LF.
 set -eu
 umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin
@@ -228,23 +228,214 @@ transaction(){
  undo "$token"
  exit 1
 }
+# Изменение адреса без передачи ссылки с паролем в аргументах процессов.
+U=/etc/config/podkop
+ipv4(){
+ printf '%s\n' "$1" | awk -F '[.]' 'NR!=1 || NF!=4 {exit 1}
+ {for(i=1;i<=4;i++)if($i!~/^(0|[1-9][0-9]?[0-9]?)$/ || $i+0>255)exit 1
+ if($1==0 || $1==127 || $1>=224 || ($1==169 && $2==254))exit 1}'
+}
+read_url(){
+ case "$1" in ''|*[!A-Za-z0-9_]*) return 1;; esac
+ [ "$(uci -q get "podkop.$1.connection_type")" = proxy ] &&
+ [ "$(uci -q get "podkop.$1.proxy_config_type")" = url ] || return 1
+ url=$(uci -q get "podkop.$1.proxy_string") || return 1
+ case "$url" in hysteria2://*@*|hy2://*@*|vless://*@*|trojan://*@*|tuic://*@*) :;; *) return 1;; esac
+ case "$url" in *"'"*|*'\'*|*[[:space:]]*) return 1;; esac
+ tailpart=${url#*@}
+ old=${tailpart%%:*}
+ case "$old" in ''|*[!A-Za-z0-9_.-]*) return 1;; esac
+ rest=${tailpart#*:}
+ port=${rest%%[/?#]*}
+ case "$port" in ''|*[!0-9]*) return 1;; esac
+ [ "$port" -gt 0 ] && [ "$port" -le 65535 ] || return 1
+ jq -e --arg tag "$1-out" --arg host "$old" --argjson port "$port" 'any(.outbounds[]; .tag==$tag and .server==$host and .server_port==$port)' "$CFG" >/dev/null
+}
+isolated(){ uci -q -c "$T/config" -C "$T/overlay" -t "$T/delta" "$@"; }
+stage_url(){
+ [ -f "$U" ] && [ ! -L "$U" ] && [ -z "$(uci changes podkop)" ] || fail 'Проверьте конфигурацию и завершите изменения LuCI.'
+ read_url "$section" || fail 'Нужна активная секция proxy с поддерживаемой URL-ссылкой.'
+ [ "$old" != "$new" ] || fail 'Этот адрес уже установлен.'
+ if ! ipv4 "$old";then
+   printf '%s\n' "${url%%#*}" | grep -Eq '[?&]sni=[^&]+' || fail 'Для домена сначала задайте явный SNI в настройках секции.'
+ fi
+ mkdir "$T/config" "$T/overlay" "$T/delta"
+ cp "$U" "$T/config/podkop"
+ updated="${url%%@*}@$new:$rest"
+ printf "set podkop.%s.proxy_string='%s'\ncommit podkop\n" "$section" "$updated" | isolated batch >/dev/null 2>&1 || fail 'Не удалось подготовить копию UCI.'
+ [ "$(isolated get "podkop.$section.proxy_string")" = "$updated" ] || fail 'Ошибка проверки ссылки.'
+ jq --arg tag "$section-out" --arg ip "$new" '(.outbounds[]|select(.tag==$tag).server)=$ip' "$CFG" >"$T/check.json"
+ sing-box check -c "$T/check.json" >"$T/log" 2>&1 || fail 'sing-box отклонил адрес.'
+ say "$section  $old → $new  (порт $port)"
+ unset url updated rest tailpart
+}
+live_url(){
+ pidof sing-box >/dev/null && nft list chain inet PodkopTable proxy >/dev/null 2>&1 &&
+ jq -e --arg tag "$section-out" --arg ip "$new" 'any(.outbounds[]; .tag==$tag and .server==$ip)' "$CFG" >/dev/null
+}
+ep_start(){
+ umask 077
+ T=$(mktemp -d /tmp/pp-vps.XXXXXX)
+ trap 'case "$T" in /tmp/pp-vps.??????) rm -rf "$T";; esac' EXIT
+ CFG=/etc/sing-box/config.json
+ if command -v uci >/dev/null;then CFG=$(uci -q get podkop.settings.config_path || echo /etc/sing-box/config.json);fi
+ B=$D/endpoint
+}
+ep_lock(){
+ mkdir -p "$B";chmod 700 "$B"
+ exec 9>/var/lock/podkop-ports-vps.lock
+ flock -n 9 || fail 'Уже идёт смена адреса.'
+}
+ep_prepare(){
+ [ ! -e "$B/armed" ] && [ ! -e "$B/rolling" ] || fail 'Незавершённая операция. Проверьте откат.'
+ mkdir "$T/before" "$T/after"
+ : >"$T/files"
+}
+ep_file(){
+ [ -f "$1" ] && [ ! -L "$1" ] || fail "Неподдерживаемый путь $1"
+ f=${1##*/}
+ cp -p "$1" "$T/before/$f"
+ cp -p "$1" "$T/after/$f"
+ echo "$1" >>"$T/files"
+}
+ep_copy(){
+ while read -r dst;do
+   cp -p "$1/${dst##*/}" "$dst.pp-vps" || return 1
+   mv -f "$dst.pp-vps" "$dst" || return 1
+ done <"$B/files"
+}
+ep_reload(){
+ if grep -Fxq "$U" "$B/files";then
+   /usr/bin/podkop reload 8>&- 9>&- >"$T/log" 2>&1 || return 1
+ fi
+}
+ep_hash(){
+ while read -r path;do sha256sum "$path" || return 1;done <"$B/files"
+}
+ep_restore(){
+ [ "$(cat "$B/armed" 2>/dev/null)" = "$1" ] && mv "$B/armed" "$B/rolling" || exit 1
+ ep_stop
+ ep_copy "$B" || fail 'Ошибка восстановления файлов.'
+ ep_reload || fail 'Проверьте запуск Podkop после возврата файлов.'
+ ep_up || fail 'Проверьте запуск после возврата файлов.'
+ rm -f "$B/hash" "$B/rolling"
+ say 'Предыдущие файлы возвращены. Проверьте связь.'
+}
+ep_back(){
+ if [ -e "$B/armed" ];then
+   yes 'Применение прервано. Восстановить файлы?' || exit 0
+   ep_restore "$(cat "$B/armed")"
+   return
+ fi
+ if [ ! -e "$B/rolling" ];then
+   [ -s "$B/hash" ] && sha256sum -c "$B/hash" >/dev/null 2>&1 || fail 'Копии нет или файлы изменились.'
+ fi
+ [ -z "$(uci changes podkop)" ] || fail 'Есть изменения в LuCI.'
+ yes 'Вернуть предыдущие файлы и перезапустить затронутые службы?' || exit 0
+ echo "back-$$" >"$B/armed"
+ ep_restore "back-$$"
+}
+ep_apply(){
+ say 'Используйте SSH из LAN. Закройте игру. Проверьте новый VPS и сертификат. Соединения прервутся.'
+ yes 'Применить указанные изменения сейчас?' || exit 0
+ [ -z "$(uci changes podkop)" ] || fail 'Изменения LuCI. Повторите.'
+ rm -f "$B/hash"
+ while read -r path;do
+   f=${path##*/}
+   cmp "$path" "$T/before/$f" >/dev/null || fail "Изменился $path"
+   cp -p "$path" "$B/$f"
+ done <"$T/files"
+ cp "$T/files" "$B/files"
+ token="$$-$(date +%s)"
+ echo "$token" >"$B/armed"
+ setsid sh -c 'i=0; while [ "$i" -lt 60 ];do sleep 3; [ "$(cat "$1/armed" 2>/dev/null)" = "$3" ] || exit 0; i=$((i+1)); done; exec "$2" _ep_timer "$3"' sh "$B" "$SELF" "$token" 8>&- 9>&- </dev/null >/dev/null 2>&1 &
+ if ep_stop && ep_copy "$T/after" && ep_reload && ep_up && ep_verify;then
+   say 'Проверьте трафик. Введите OK в течение 75 секунд для сохранения.'
+   if IFS= read -r -t 75 answer && [ "$answer" = OK ];then
+     [ "$(cat "$B/armed")" = "$token" ] || fail 'Таймер истёк.'
+     ep_hash >"$B/hash"
+     mv "$B/armed" "$B/confirmed"
+     say 'Адрес сохранён.'
+     return
+   fi
+ fi
+ say 'Проверка или подтверждение не прошли. Откат.'
+ ep_restore "$token"
+ exit 1
+}
+
+ep_stop(){ :; }
+ep_up(){ :; }
+ep_verify(){
+ i=0
+ while [ "$i" -lt 15 ];do
+   if live_url;then return 0;fi
+   sleep 1;i=$((i+1))
+ done
+ return 1
+}
+servers(){
+ sections | while read -r name kind type;do
+   if read_url "$name";then
+     echo "$name  $type  $old:$port"
+   fi
+ done
+}
+server(){
+ if [ "$#" = 0 ];then
+   servers >"$T/list"
+   [ -s "$T/list" ] || fail 'Нет поддерживаемых URL-секций с активным выходом.'
+   awk '{print NR ") " $0}' "$T/list"
+   ask 'Номер секции?'
+   case "$answer" in ''|*[!0-9]*) fail 'Введите номер.';; esac
+   section=$(awk -v i="$answer" 'NR==i{print $1}' "$T/list")
+   [ -n "$section" ] || fail 'Нет такой секции.'
+   ask 'Новый IPv4 сервера?';new=$answer
+ elif [ "$#" = 2 ];then section=$1;new=$2
+ else fail 'Укажите имя секции и IPv4.';fi
+ ipv4 "$new" || fail 'Проверьте IPv4.'
+ ep_file "$U"
+ stage_url
+ if [ -f /etc/wz18/duo ] && [ -f /usr/sbin/wz18 ] && grep -Fxq "pl=$old" /usr/sbin/wz18 && grep -Fq "$section-out" /usr/sbin/wz18;then
+   fail 'Адрес связан с резервным выходом GRE. Используйте warzone-gre.sh change для согласованной замены.'
+ fi
+ cat "$T/config/podkop" >"$T/after/podkop"
+ if [ "$cmd" = server-test ];then say 'Проверка пройдена без изменения адреса.';return;fi
+ ep_apply
+}
+
+
 root
 cmd=${1:-menu}
 [ "$#" = 0 ] || shift
 if [ "$cmd" = _timer ];then tempdir; undo "$1"; exit;fi
 case "$cmd" in
+ _ep_timer) ep_start;ep_restore "$1";exit;;
+ servers) deps;servers;exit;;
+ server|server-test|server-back)
+   if [ "$cmd" != server-back ];then deps;fi
+   if [ "$cmd" != server-test ];then
+     [ -x "$SELF" ] || fail 'Сначала установите скрипт.'
+     exec 8>"$D/lock";flock -n 8 || fail 'Другая операция.'
+     [ ! -e "$D/armed" ] && [ ! -e "$D/rolling" ] || fail 'Идёт применение правил.'
+   fi
+   ep_start
+   if [ "$cmd" != server-test ];then ep_lock;fi
+   if [ "$cmd" = server-back ];then ep_back;else ep_prepare;server "$@";fi
+   exit;;
  menu)
    [ -x "$SELF" ] || fail "Установка: sh $0 install"
    while :;do
      echo
      echo 'Podkop Ports | 1 Добавить  2 Список  3 Удалить  4 Проверить'
-     echo '5 Применить  6 Сбросить черновик  7 Статус  8 Откат  0 Выход'
+     echo '5 Применить  6 Сбросить черновик  7 Статус  8 Откат'
+     echo '9 Изменить IP сервера  10 Серверы  11 Откат IP  0 Выход'
      ask 'Выбор?'
      case "$answer" in
        1) "$SELF" add || :;; 2) "$SELF" list || :;;
        3) "$SELF" list || :; ask 'Номер из черновика (или основного списка, если черновика нет)?'; "$SELF" delete "$answer" || :;;
        4) "$SELF" check || :;; 5) "$SELF" apply || :;; 6) "$SELF" discard || :;;
-       7) "$SELF" status || :;; 8) "$SELF" rollback || :;; 0) exit;; *) say 'Выберите пункт меню.';;
+       7) "$SELF" status || :;; 8) "$SELF" rollback || :;; 9) "$SELF" server || :;; 10) "$SELF" servers || :;; 11) "$SELF" server-back || :;; 0) exit;; *) say 'Выберите пункт меню.';;
      esac
    done;;
  check|test|sections|install) :;;
@@ -309,5 +500,5 @@ case "$cmd" in
    fi
    if [ "$(readlink "$BIN" || :)" = "$SELF" ];then rm -f "$BIN";fi
    say "Вставка и команда отключены. Копии оставлены в $D.";;
- *) fail 'Команды: install sections menu list add delete discard check test apply status rollback uninstall';;
+ *) fail 'Команды: servers server-test server server-back install sections menu list add delete discard check test apply status rollback uninstall';;
 esac
