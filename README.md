@@ -1,5 +1,20 @@
 # Podkop Ports 1.0 для OpenWrt
 
+## Быстрая установка через SSH
+
+Подключитесь к роутеру по SSH как `root`. Если Podkop уже настроен и запущен, скопируйте и выполните весь блок.
+
+```sh
+wget -O /tmp/podkop-ports.sh https://raw.githubusercontent.com/d0602821-star/podkop-ports/main/podkop-ports.sh &&
+sh /tmp/podkop-ports.sh check &&
+sh /tmp/podkop-ports.sh install &&
+podkop-ports
+```
+
+После успешной проверки и установки откроется меню. Для повторного запуска введите `podkop-ports`.
+
+## Ручная установка и настройка
+
 Скрипт направляет выбранные IPv4-соединения устройства через существующую секцию Podkop. Например, ПК с IP 192.168.1.100 отправляет UDP с локального порта 3074 через секцию gaming_proxy. Остальные соединения обслуживаются по прежним правилам. Входящие порты со стороны интернета скрипт не открывает.
 
 **Перед установкой** скачайте [скрипт](https://raw.githubusercontent.com/d0602821-star/podkop-ports/main/podkop-ports.sh) или выберите Code → Download ZIP. При наличии более ранней маркировки трафика, например для GRE, такие пакеты могут обходить Podkop.
